@@ -45,59 +45,57 @@ public class ShadowUtils {
          GL.stencilTest(false);
          GL.colorMask(true, true, true, true);
 
-         if (lastWidth != width || lastHeight != height) {
+         boolean resized = lastWidth != width || lastHeight != height;
+         if (resized) {
             fbo1.resizeTo(width, height);
             fbo2.resizeTo(width, height);
             lastWidth = width;
             lastHeight = height;
          }
 
-         boolean shouldRefreshMask = false;
-         if (shadowTimer.delay((double)(1000.0F / Math.max(1.0F, fps)))) {
+         boolean shouldRefreshMask = resized;
+         if (!shouldRefreshMask && shadowTimer.delay((double)(1000.0F / Math.max(1.0F, fps)))) {
             shouldRefreshMask = true;
-            shadowTimer.reset();
          }
 
-         GL.enableBlend();
+         if (shouldRefreshMask) {
+            shadowTimer.reset();
+            maskTarget.paintMask(stack, EventType.SHADOW);
+            GL.enableBlend();
+            GL.defaultBlendFunc();
+            GL.disableDepth();
+            GL.depthMask(false);
+         }
+
          shader.bind();
          shader.set("u_Size", (double)width, (double)height);
+         shader.set("u_Texture", 0);
          PostProcessRenderer.beginRender(stack);
          began = true;
 
          if (shouldRefreshMask) {
-            maskTarget.paintMask(stack, EventType.SHADOW);
             int maskTexture = maskTarget.glTextureId();
             if (maskTexture <= 0) {
-               maskTexture = 0;
+               return;
             }
 
-            fbo1.bind();
-            fbo1.setViewport();
-            GL.bindTexture(maskTexture);
-            shader.set("u_Direction", 1.0, 0.0);
-            PostProcessRenderer.render(stack);
-
-            fbo2.bind();
-            fbo2.setViewport();
-            GL.bindTexture(fbo1.texture);
-            shader.set("u_Direction", 0.0, 1.0);
-            PostProcessRenderer.render(stack);
-
-            fbo1.bind();
-            fbo1.setViewport();
-            GL.bindTexture(fbo2.texture);
-            shader.set("u_Direction", 1.0, 0.0);
-            PostProcessRenderer.render(stack);
+            GL.disableBlend();
+            blurPass(stack, fbo1, maskTexture, 1.0F, 0.0F);
+            blurPass(stack, fbo2, fbo1.texture, 0.0F, 1.0F);
+            blurPass(stack, fbo1, fbo2.texture, 1.0F, 0.0F);
          }
 
          GL.bindFramebuffer(mainFramebuffer);
          GL.viewport(0, 0, width, height);
          GL.disableDepth();
          GL.depthMask(false);
+         GL.enableBlend();
+         GL.defaultBlendFunc();
          shader.bind();
          shader.set("u_Size", (double)width, (double)height);
-         GL.bindTexture(fbo1.texture);
+         shader.set("u_Texture", 0);
          shader.set("u_Direction", 0.0, 1.0);
+         GL.bindTexture(fbo1.texture, 0);
          PostProcessRenderer.render(stack);
       } catch (Throwable throwable) {
          unavailable = true;
@@ -105,6 +103,7 @@ public class ShadowUtils {
       } finally {
          try {
             GL.disableBlend();
+            GL.defaultBlendFunc();
             if (began) {
                PostProcessRenderer.endRender();
             }
@@ -117,6 +116,17 @@ public class ShadowUtils {
          } catch (Throwable ignored) {
          }
       }
+   }
+
+   private static void blurPass(PoseStack stack, Framebuffer target, int sourceTexture, float directionX, float directionY) {
+      target.bind();
+      target.setViewport();
+      shader.bind();
+      shader.set("u_Size", (double)target.width, (double)target.height);
+      shader.set("u_Texture", 0);
+      GL.bindTexture(sourceTexture, 0);
+      shader.set("u_Direction", (double)directionX, (double)directionY);
+      PostProcessRenderer.render(stack);
    }
 
    private static boolean ensureResources() {

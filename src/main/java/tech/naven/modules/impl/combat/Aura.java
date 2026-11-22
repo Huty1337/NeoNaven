@@ -3,9 +3,7 @@ package tech.naven.modules.impl.combat;
 import tech.naven.Naven;
 import tech.naven.events.api.EventTarget;
 import tech.naven.events.api.types.EventType;
-import tech.naven.events.impl.EventAttackSlowdown;
 import tech.naven.events.impl.EventClick;
-import tech.naven.events.impl.EventMoveInput;
 import tech.naven.events.impl.EventRender;
 import tech.naven.events.impl.EventRender2D;
 import tech.naven.events.impl.EventRespawn;
@@ -87,8 +85,6 @@ public class Aura extends Module {
    BooleanValue infSwitch = ValueBuilder.create(this, "Infinity Switch").setDefaultBooleanValue(false).build().getBooleanValue();
    BooleanValue preferBaby = ValueBuilder.create(this, "Prefer Baby").setDefaultBooleanValue(false).build().getBooleanValue();
    BooleanValue moreParticles = ValueBuilder.create(this, "More Particles").setDefaultBooleanValue(false).build().getBooleanValue();
-   BooleanValue keepSprint = ValueBuilder.create(this, "Keep Sprint").setDefaultBooleanValue(true).build().getBooleanValue();
-   private boolean sprintCancelled;
    FloatValue aimRange = ValueBuilder.create(this, "Aim Range")
       .setDefaultFloatValue(5.0F)
       .setFloatStep(0.1F)
@@ -232,7 +228,6 @@ public class Aura extends Module {
    public void onEnable() {
       rotation = null;
       this.index = 0;
-      this.sprintCancelled = false;
       target = null;
       aimingTarget = null;
       targets.clear();
@@ -240,7 +235,6 @@ public class Aura extends Module {
 
    @Override
    public void onDisable() {
-      this.sprintCancelled = false;
       target = null;
       aimingTarget = null;
       super.onDisable();
@@ -248,77 +242,18 @@ public class Aura extends Module {
 
    @EventTarget
    public void onRespawn(EventRespawn e) {
-      this.sprintCancelled = false;
       target = null;
       aimingTarget = null;
       this.toggle();
    }
 
-   @EventTarget
-   public void onAttackSlowdown(EventAttackSlowdown e) {
-      if (!this.keepSprint.getCurrentValue()) {
-         e.setCancelled(true);
-      }
-   }
-
-   public void markSprintReleased() {
-      this.sprintCancelled = true;
-   }
-
-   public boolean isSprintReleased() {
-      return this.sprintCancelled;
-   }
-
-   public static boolean isSprintReleaseWindow() {
-      return mc.player != null && !mc.player.onGround();
-   }
-
-   public static boolean shouldKeepSprintInDelayWindow() {
-      return mc.player != null && mc.player.onGround();
-   }
-
-   public boolean shouldStopSprint() {
-      if (!this.isEnabled() || !this.keepSprint.getCurrentValue() || this.sprintCancelled) {
-         return false;
-      }
-
-      if (mc.player == null || target == null || mc.player.isUsingItem()) {
-         return false;
-      }
-
-      Velocity velocity = (Velocity)Naven.getInstance().getModuleManager().getModule(Velocity.class);
-      if (velocity.isInDelayWindow() && shouldKeepSprintInDelayWindow()) {
-         return false;
-      }
-
-      return this.canAttackTarget() && isSprintReleaseWindow();
-   }
-
-   private boolean canAttackTarget() {
-      return target != null
-         && mc.player != null
-         && target.getBoundingBox().distanceToSqr(mc.player.position()) <= 12.25
-         && mc.player.hasLineOfSight(target);
-   }
-
-   @EventTarget
-   public void onMoveInput(EventMoveInput e) {
-      if (this.keepSprint.getCurrentValue() && this.sprintCancelled && mc.player != null && !mc.player.isSprinting()) {
-         e.setJump(false);
-      }
+   public float getAimRange() {
+      return this.aimRange.getCurrentValue();
    }
 
    @EventTarget
    public void onMotion(EventRunTicks event) {
       if (event.getType() == EventType.PRE && mc.player != null) {
-         if (!isSprintReleaseWindow()
-            || mc.player.isInWater()
-            || mc.player.isInLava()
-            || mc.player.isPassenger()
-            || mc.player.isFallFlying()
-            || mc.player.getAbilities().flying) {
-            this.sprintCancelled = false;
-         }
          if (mc.screen instanceof AbstractContainerScreen
             || Naven.getInstance().getModuleManager().getModule(Stuck.class).isEnabled()
             || InventoryUtils.shouldDisableFeatures()) {

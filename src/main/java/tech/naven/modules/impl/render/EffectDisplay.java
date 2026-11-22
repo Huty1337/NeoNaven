@@ -20,7 +20,9 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
 
+import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.renderer.RenderPipelines;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.core.Holder;
 import net.minecraft.util.StringUtil;
@@ -34,16 +36,10 @@ import org.joml.Vector4f;
    category = Category.RENDER
 )
 public class EffectDisplay extends Module {
-   private List<Runnable> list;
    private final Map<Holder<MobEffect>, EffectDisplay.MobEffectInfo> infos = new ConcurrentHashMap<>();
    private final Color headerColor = new Color(150, 45, 45, 255);
    private final Color bodyColor = new Color(0, 0, 0, 50);
    private final List<Vector4f> blurMatrices = new ArrayList<>();
-
-   @EventTarget(4)
-   public void renderIcons(EventRender2D e) {
-      this.list.forEach(Runnable::run);
-   }
 
    @EventTarget
    public void onShader(EventShader e) {
@@ -81,7 +77,6 @@ public class EffectDisplay extends Module {
       }
 
       int startY = mc.getWindow().getGuiScaledHeight() / 2 - this.infos.size() * 16;
-      this.list = Lists.newArrayListWithExpectedSize(this.infos.size());
       this.blurMatrices.clear();
 
       for (Entry<Holder<MobEffect>, EffectDisplay.MobEffectInfo> entry : this.infos.entrySet()) {
@@ -125,6 +120,14 @@ public class EffectDisplay extends Module {
          harmony.render(guiGraphics, text, (double)(x + 27.0F), (double)(y + 7.0F), this.headerColor, true, 0.3);
          String duration = StringUtil.formatTickDuration(effectInfo.duration, mc.level.tickRateManager().tickrate());
          harmony.render(guiGraphics, duration, (double)(x + 27.0F), (double)(y + 17.0F), Color.WHITE, true, 0.25);
+         guiGraphics.blitSprite(
+            RenderPipelines.GUI_TEXTURED,
+            Gui.getMobEffectSprite(entry.getKey()),
+            (int)(x + 6.0F),
+            (int)(y + 6.0F),
+            18,
+            18
+         );
          startY += 34;
       }
    }

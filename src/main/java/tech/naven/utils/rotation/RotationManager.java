@@ -59,8 +59,8 @@ public class RotationManager {
          AutoThrow autoThrow = (AutoThrow)Naven.getInstance().getModuleManager().getModule(AutoThrow.class);
          Helper helper = (Helper)Naven.getInstance().getModuleManager().getModule(Helper.class);
          active = true;
-         if (autoMLG.isEnabled() && autoMLG.rotation) {
-            setRotations(new Vector2f(mc.player.getYRot(), 90.0F));
+         if (autoMLG.isEnabled() && autoMLG.rots != null) {
+            setRotations(new Vector2f(autoMLG.rots.x, autoMLG.rots.y));
          } else if (longJump.isEnabled() && LongJump.rotation != null) {
             setRotations(LongJump.rotation.toVec2f());
          } else if (attackCrystal.isEnabled() && AttackCrystal.rotations != null) {

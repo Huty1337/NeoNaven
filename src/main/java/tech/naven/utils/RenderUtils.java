@@ -70,7 +70,6 @@ public class RenderUtils {
       }
    }
 
-
    private static void innerFill(Matrix4f matrix, float minX, float minY, float maxX, float maxY, int color) {
       float x0 = Math.min(minX, maxX);
       float x1 = Math.max(minX, maxX);

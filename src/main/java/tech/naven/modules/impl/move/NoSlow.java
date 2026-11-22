@@ -1,522 +1,435 @@
 package tech.naven.modules.impl.move;
 
+import tech.naven.Naven;
 import tech.naven.events.api.EventTarget;
 import tech.naven.events.api.types.EventType;
-import tech.naven.events.impl.EventMoveInput;
 import tech.naven.events.impl.EventPacket;
+import tech.naven.events.impl.EventRespawn;
 import tech.naven.events.impl.EventRunTicks;
 import tech.naven.events.impl.EventSlowdown;
-import tech.naven.events.impl.EventUpdate;
 import tech.naven.modules.Category;
 import tech.naven.modules.Module;
 import tech.naven.modules.ModuleInfo;
 import tech.naven.utils.NetworkUtils;
+import tech.naven.values.ValueBuilder;
+import tech.naven.values.impl.BooleanValue;
+
+import java.lang.reflect.Field;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ClientboundDisconnectPacket;
 import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
-import net.minecraft.network.protocol.common.ClientboundPingPacket;
-import net.minecraft.network.protocol.common.ServerboundPongPacket;
-import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
-import net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket;
-import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
-import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
-import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
-import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
-import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
+import net.minecraft.network.protocol.game.*;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.ItemUseAnimation;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.item.PotionItem;
+import net.minecraft.world.phys.HitResult;
 
 @ModuleInfo(
-   name = "NoSlow",
-   description = "NoSlowDown",
-   category = Category.MOVEMENT
+        name = "NoSlow",
+        description = "NoSlowDown",
+        category = Category.MOVEMENT
 )
-public class NoSlow extends Module { //sh1t
-   private final FullMode fullMode = new FullMode();
-   private final LegacyMode legacyMode = new LegacyMode();
+public class NoSlow extends Module {
+
+   public static final int HOLD_LIMIT_BASE = 32;
+   public static final int HOLD_LIMIT_RANGED = 35;
+
+   private final BooleanValue bowNoSlow = ValueBuilder.create(this, "Bow NoSlow")
+           .setDefaultBooleanValue(true)
+           .build()
+           .getBooleanValue();
+   private final BooleanValue waterCheck = ValueBuilder.create(this, "Water Check")
+           .setDefaultBooleanValue(true)
+           .build()
+           .getBooleanValue();
+
+   private final BooleanValue handSwap = ValueBuilder.create(this, "Hand Swap")
+           .setDefaultBooleanValue(false)
+           .build()
+           .getBooleanValue();
+
+   private static final Field sprintTriggerTimeField = resolveSprintTriggerTime();
+
+   private final Queue<Packet<?>> buffered = new ConcurrentLinkedQueue<>();
+   private boolean holding;
+   private boolean buffering;
+   private boolean swapPending;
+   private boolean flushPending;
+   private int holdCounter;
+   private ItemUseAnimation activeAction = ItemUseAnimation.NONE;
+
+   private static Field resolveSprintTriggerTime() {
+      for (String candidate : new String[]{"sprintTriggerTime", "f_108583_"}) {
+         try {
+            Field field = net.minecraft.client.player.LocalPlayer.class.getDeclaredField(candidate);
+            field.setAccessible(true);
+            return field;
+         } catch (Throwable ignored) {
+         }
+      }
+      for (Field field : net.minecraft.client.player.LocalPlayer.class.getDeclaredFields()) {
+         if (field.getType() != int.class) continue;
+         if (field.getName().contains("sprint") || field.getName().startsWith("f_1085")) {
+            try {
+               field.setAccessible(true);
+               return field;
+            } catch (Throwable ignored) {
+            }
+         }
+      }
+      return null;
+   }
+
+   private void reset() {
+      this.buffered.clear();
+      this.holding = false;
+      this.buffering = false;
+      this.swapPending = false;
+      this.flushPending = false;
+      this.holdCounter = 0;
+      this.activeAction = ItemUseAnimation.NONE;
+   }
+
+   private boolean isStew(ItemStack stack) {
+      return stack.is(Items.MUSHROOM_STEW) || stack.is(Items.RABBIT_STEW)
+              || stack.is(Items.BEETROOT_SOUP) || stack.is(Items.SUSPICIOUS_STEW);
+   }
+
+   public static boolean isDesyncing() {
+      try {
+         Module module = Naven.getInstance().getModuleManager().getModule(NoSlow.class);
+         return module instanceof NoSlow noSlow && noSlow.buffering;
+      } catch (Throwable ignored) {
+         return false;
+      }
+   }
+
+   private int limitTicks() {
+      if (this.activeAction == ItemUseAnimation.BOW
+              || this.activeAction == ItemUseAnimation.CROSSBOW
+              || this.activeAction == ItemUseAnimation.SPEAR) {
+         return HOLD_LIMIT_RANGED;
+      }
+      return HOLD_LIMIT_BASE;
+   }
+
+   private boolean shouldApplyNoSlow(ItemUseAnimation action) {
+      if (action == ItemUseAnimation.EAT || action == ItemUseAnimation.DRINK || action == ItemUseAnimation.SPEAR) {
+         return true;
+      }
+      if (action == ItemUseAnimation.BOW || action == ItemUseAnimation.CROSSBOW) {
+         return this.bowNoSlow.getCurrentValue();
+      }
+      return false;
+   }
+
+   private void flushNow() {
+      this.buffering = false;
+      this.holding = false;
+      this.holdCounter = 0;
+      this.activeAction = ItemUseAnimation.NONE;
+      ClientPacketListener listener = mc.getConnection();
+      while (!this.buffered.isEmpty()) {
+         Packet<?> packet = this.buffered.poll();
+         if (packet == null) continue;
+         try {
+            replay(packet, listener);
+         } catch (Throwable ignored) {
+         }
+      }
+      this.restoreHands();
+   }
+
+   private boolean waterBlocked() {
+      if (!this.waterCheck.getCurrentValue() || mc.player == null) {
+         return false;
+      }
+      return mc.player.isInWater() || mc.player.isSwimming();
+   }
+
+   private boolean scaffoldActive() {
+      try {
+         Module scaffold = Naven.getInstance().getModuleManager().getModule(Scaffold.class);
+         return scaffold != null && scaffold.isEnabled();
+      } catch (Throwable ignored) {
+         return false;
+      }
+   }
+
+   private void restoreHands() {
+      if (this.swapPending) {
+         this.sendSwap();
+         this.swapPending = false;
+      }
+   }
+
+   private boolean hasUsableBothHands() {
+      ItemStack main = mc.player.getMainHandItem();
+      ItemStack off = mc.player.getOffhandItem();
+      if (main.isEmpty() || off.isEmpty()) {
+         return false;
+      }
+      if (main.getItem() == off.getItem()) {
+         return true;
+      }
+      return this.isConsumableAction(main.getUseAnimation())
+              && this.isConsumableAction(off.getUseAnimation());
+   }
+
+   private void sendSwap() {
+      NetworkUtils.sendPacketNoEvent(new ServerboundPlayerActionPacket(
+              ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN));
+   }
+
+   private static void replay(Packet<?> packet, ClientPacketListener listener) {
+      if (listener == null) {
+         return;
+      }
+      ((Packet<? super ClientPacketListener>) packet).handle(listener);
+   }
+
+   private boolean isLiveWhileUsing(Packet<?> packet) {
+      if (packet instanceof ClientboundEntityEventPacket entityEvent
+              && entityEvent.getEventId() == 9
+              && mc.level != null
+              && entityEvent.getEntity(mc.level) == mc.player) {
+         return true;
+      }
+      if (packet instanceof ClientboundKeepAlivePacket
+              || packet instanceof ClientboundLoginPacket
+              || packet instanceof ClientboundRespawnPacket
+              || packet instanceof ClientboundDisconnectPacket
+              || packet instanceof ClientboundLevelChunkWithLightPacket
+              || packet instanceof ClientboundForgetLevelChunkPacket
+              || packet instanceof ClientboundPlayerPositionPacket) {
+         return true;
+      }
+      if (packet instanceof ClientboundSetEntityDataPacket data) {
+         return data.id() == mc.player.getId();
+      }
+      if (packet instanceof ClientboundSetEntityMotionPacket motion) {
+         return motion.getId() == mc.player.getId();
+      }
+      return packet instanceof ClientboundPlayerChatPacket
+              || packet instanceof ClientboundSystemChatPacket
+              || packet instanceof ClientboundDisguisedChatPacket
+              || packet instanceof ClientboundSetDisplayObjectivePacket
+              || packet instanceof ClientboundSetEquipmentPacket
+              || packet instanceof ClientboundAddEntityPacket
+              || packet instanceof ClientboundRemoveEntitiesPacket
+              || packet instanceof ClientboundSetHealthPacket
+              || packet instanceof ClientboundBossEventPacket
+              || packet instanceof ClientboundSetObjectivePacket
+              || packet instanceof ClientboundSetScorePacket
+              || packet instanceof ClientboundSetTitleTextPacket
+              || packet instanceof ClientboundSetSubtitleTextPacket
+              || packet instanceof ClientboundSetTitlesAnimationPacket
+              || packet instanceof ClientboundClearTitlesPacket
+              || packet instanceof ClientboundMoveEntityPacket
+              || packet instanceof ClientboundTeleportEntityPacket
+              || packet instanceof ClientboundRotateHeadPacket
+              || packet instanceof ClientboundDamageEventPacket
+              || packet instanceof ClientboundSoundPacket
+              || packet instanceof ClientboundSoundEntityPacket
+              || packet instanceof ClientboundBundlePacket;
+   }
+
+   private boolean handleUseItem(ServerboundUseItemPacket packet) {
+      if (this.buffering || this.waterBlocked()) {
+         return false;
+      }
+      ItemStack stack = mc.player.getItemInHand(packet.getHand());
+      if (CrossbowItem.isCharged(stack) || this.isStew(stack)) {
+         return false;
+      }
+      ItemUseAnimation action = stack.getUseAnimation();
+      if (!this.shouldApplyNoSlow(action)) {
+         return false;
+      }
+      if (mc.hitResult != null && mc.hitResult.getType() != HitResult.Type.MISS) {
+         return false;
+      }
+      this.holding = true;
+      this.buffering = true;
+      this.activeAction = action;
+      this.holdCounter = 0;
+      this.flushPending = false;
+      this.buffered.clear();
+      if (this.handSwap.getCurrentValue()
+              && !(this.hasUsableBothHands() || action != ItemUseAnimation.EAT && action != ItemUseAnimation.DRINK)) {
+         this.sendSwap();
+         this.swapPending = true;
+         InteractionHand opposite = packet.getHand() == InteractionHand.MAIN_HAND
+                 ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
+         NetworkUtils.sendPacketNoEvent(new ServerboundUseItemPacket(
+                 opposite, packet.getSequence(), mc.player.getYRot(), mc.player.getXRot()));
+         return true;
+      }
+      return false;
+   }
+
+   private boolean isConsumableAction(ItemUseAnimation action) {
+      return action == ItemUseAnimation.EAT || action == ItemUseAnimation.DRINK
+              || action == ItemUseAnimation.BOW || action == ItemUseAnimation.CROSSBOW;
+   }
 
    @Override
    public void onEnable() {
-      this.fullMode.onEnable();
-      this.legacyMode.onEnable();
+      this.reset();
    }
 
    @Override
    public void onDisable() {
-      this.fullMode.onDisable();
-      this.legacyMode.onDisable();
+      this.flushNow();
+      this.reset();
    }
 
    @EventTarget
-   public void onPreTick(EventRunTicks event) {
-      if (event.getType() != EventType.PRE) {
+   public void onRespawn(EventRespawn event) {
+      this.flushNow();
+      this.reset();
+   }
+
+   @EventTarget
+   public void onRunTicks(EventRunTicks event) {
+      if (event.getType() == EventType.PRE) {
+         this.handlePreTick();
+      } else if (event.getType() == EventType.POST) {
+         this.handlePostTick();
+      }
+   }
+
+   private void handlePreTick() {
+      if (mc.player == null) {
+         this.reset();
          return;
       }
-
-      if (this.fullMode.isActive()) {
-         this.fullMode.onPreTick();
+      if (this.waterBlocked()) {
+         if (this.holding || this.buffering) {
+            this.flushNow();
+         }
          return;
       }
+      if (this.buffering && this.scaffoldActive()) {
+         this.flushNow();
+         return;
+      }
+      if (this.buffering && mc.player.getMainHandItem().is(Items.MILK_BUCKET)) {
+         this.flushNow();
+         return;
+      }
+      if (this.flushPending) {
+         this.flushNow();
+         this.flushPending = false;
+      }
+      if (!this.buffering) {
+         if (this.swapPending && !mc.player.isUsingItem()) {
+            this.restoreHands();
+         }
+         return;
+      }
+      this.holdCounter++;
+      boolean ranged = this.activeAction == ItemUseAnimation.BOW
+              || this.activeAction == ItemUseAnimation.CROSSBOW
+              || this.activeAction == ItemUseAnimation.SPEAR;
+      if (ranged && this.holdCounter >= HOLD_LIMIT_RANGED) {
+         this.flushPending = true;
+         mc.options.keyUse.setDown(false);
+         return;
+      }
+      if (!mc.player.isUsingItem()) {
+         this.flushPending = true;
+         return;
+      }
+      if (this.holdCounter >= HOLD_LIMIT_BASE * 2) {
+         this.flushPending = true;
+         mc.options.keyUse.setDown(false);
+      }
+   }
 
-      if (!this.legacyMode.isActive()) {
-         this.fullMode.onPreTick();
-         if (this.fullMode.isActive()) {
-            return;
+   private void handlePostTick() {
+      if (mc.player == null) {
+         return;
+      }
+      if (!this.holding || !this.buffering || this.waterBlocked()) {
+         return;
+      }
+      if (!mc.player.input.hasForwardImpulse()) {
+         return;
+      }
+      if (!mc.player.isSprinting()) {
+         mc.player.setSprinting(true);
+      }
+      if (sprintTriggerTimeField != null) {
+         try {
+            sprintTriggerTimeField.setInt(mc.player, 0);
+         } catch (Throwable ignored) {
          }
       }
-
-   }
-
-   @EventTarget
-   public void onUpdate(EventUpdate event) {
-      if (this.fullMode.isActive()) {
-         return;
-      }
-
-      this.legacyMode.onUpdate(event);
-   }
-
-   @EventTarget
-   public void onSlowDown(EventSlowdown event) {
-      if (this.fullMode.isActive()) {
-         this.fullMode.onSlowDown(event);
-      } else {
-         this.legacyMode.onSlowDown(event);
-      }
-   }
-
-   @EventTarget
-   public void onMoveInput(EventMoveInput event) {
-      if (mc.player != null && mc.player.isUsingItem() && !mc.player.isPassenger()) {
-         event.setForward(event.getForward() * 5.0F);
-         event.setStrafe(event.getStrafe() * 5.0F);
-         if (!event.isSneak()) {
-            mc.player.setSprinting(true);
-         }
-      }
-
-      if (!this.fullMode.isActive()) {
-         return;
-      }
-
-      this.fullMode.onMoveInput(event);
    }
 
    @EventTarget
    public void onPacket(EventPacket event) {
-      if (this.fullMode.isActive()) {
-         this.fullMode.onPacket(event);
-      } else {
-         this.legacyMode.onPacket(event);
-      }
-   }
-
-   private boolean isConsumable(ItemStack stack) {
-      if (stack == null || stack.isEmpty()) {
-         return false;
-      }
-
-      return stack.has(DataComponents.FOOD) || stack.getItem() instanceof PotionItem;
-   }
-
-   private boolean isUsingConsumable() {
-      return mc.player != null
-         && mc.player.isUsingItem()
-         && mc.player.getUseItemRemainingTicks() > 0
-         && this.isConsumable(mc.player.getUseItem());
-   }
-
-   private final class FullMode {
-      private Step step = Step.NONE;
-      private int noUsingItemTicks = 0;
-      private final Queue<ServerboundPongPacket> queuedPongs = new ConcurrentLinkedQueue<>();
-      private InteractionHand targetHand = InteractionHand.MAIN_HAND;
-      private boolean swapped = false;
-      private boolean forcedUseKeyDown = false;
-
-      void onEnable() {
-         this.step = Step.NONE;
-         this.noUsingItemTicks = 0;
-         this.queuedPongs.clear();
-         this.targetHand = InteractionHand.MAIN_HAND;
-         this.swapped = false;
-         this.forcedUseKeyDown = false;
-      }
-
-      void onDisable() {
-         this.abort(true);
-      }
-
-      boolean isActive() {
-         return this.step != Step.NONE;
-      }
-
-      String getStepName() {
-         return switch (this.step) {
-            case PRE_SWAP -> "Pre Swap";
-            case USING -> "Using";
-            default -> "Idle";
-         };
-      }
-
-      private boolean shouldStart() {
-         if (!NoSlow.this.isUsingConsumable() || mc.player == null) {
-            return false;
-         }
-
-         return mc.player.getUsedItemHand() == InteractionHand.OFF_HAND && !mc.player.getMainHandItem().is(Items.AIR);
-      }
-
-      void onPreTick() {
-         if (mc.player == null) {
+      if (event.getType() == EventType.RECEIVE) {
+         if (mc.player == null || !this.buffering || this.waterBlocked()) {
             return;
          }
-
-         if (this.step == Step.NONE && this.shouldStart()) {
-            if (mc.getConnection() == null) {
-               return;
-            }
-
-            InteractionHand usedHand = mc.player.getUsedItemHand();
-            this.targetHand = usedHand == InteractionHand.MAIN_HAND ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
-            this.step = Step.PRE_SWAP;
-            this.noUsingItemTicks = 0;
-            this.queuedPongs.clear();
-            this.swapped = true;
-            if (mc.player.containerMenu != mc.player.inventoryMenu) {
-               NetworkUtils.sendPacketNoEvent(new ServerboundContainerClosePacket(mc.player.containerMenu.containerId));
-            }
-
-            if (mc.options != null) {
-               mc.options.keyUse.setDown(false);
-               this.forcedUseKeyDown = true;
-            }
-
-            this.swapSilent();
-         }
-
-         if (mc.options != null && this.step != Step.NONE && this.step != Step.USING) {
-            mc.options.keyUse.setDown(false);
-            this.forcedUseKeyDown = true;
-         }
-
-         if (this.step == Step.USING) {
-            boolean using = NoSlow.this.isUsingConsumable();
-            if (using) {
-               this.noUsingItemTicks = 0;
-            } else {
-               this.noUsingItemTicks++;
-               if (this.noUsingItemTicks >= 5) {
-                  this.releaseQueuedPongs();
-                  if (mc.getConnection() != null) {
-                     NetworkUtils.sendPacketNoEvent(
-                        new ServerboundPlayerActionPacket(
-                           ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN
-                        )
-                     );
-                  }
-
-                  this.abort(false);
-               }
-            }
-         } else {
-            this.noUsingItemTicks = 0;
-         }
-      }
-
-      void onSlowDown(EventSlowdown event) {
-         if (mc.player == null) {
-            return;
-         }
-
-         if (this.step != Step.USING) {
-            return;
-         }
-
-         if (!NoSlow.this.isUsingConsumable()) {
-            return;
-         }
-      }
-
-      void onMoveInput(EventMoveInput event) {
-         if (mc.player == null) {
-            return;
-         }
-
-         if (this.step == Step.USING && !event.isSneak()) {
-            mc.player.setSprinting(true);
-         }
-      }
-
-      void onPacket(EventPacket event) {
-         if (mc.player == null) {
-            return;
-         }
-
          Packet<?> packet = event.getPacket();
-         if (event.getType() == EventType.SEND) {
-            if (packet instanceof ServerboundPongPacket pong && this.step != Step.NONE) {
-               event.setCancelled(true);
-               this.queuedPongs.add(pong);
-               return;
-            }
-
-            if (packet instanceof ServerboundPlayerActionPacket actionPacket
-               && actionPacket.getAction() == ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM
-               && this.step == Step.USING) {
-               this.abort(true);
-               return;
-            }
-
-            if (packet instanceof ServerboundUseItemPacket usePacket
-               && this.step == Step.USING
-               && this.swapped
-               && usePacket.getHand() != this.targetHand
-               && mc.getConnection() != null) {
-               event.setCancelled(true);
-               NetworkUtils.sendPacketNoEvent(
-                  new ServerboundUseItemPacket(this.targetHand, usePacket.getSequence(), mc.player.getYRot(), mc.player.getXRot())
-               );
-            }
-
+         if (this.isLiveWhileUsing(packet)) {
             return;
          }
-
-         if (event.getType() == EventType.RECEIVE && this.step == Step.PRE_SWAP) {
-            if (packet instanceof ClientboundContainerSetSlotPacket || packet instanceof ClientboundContainerSetContentPacket) {
-               if (mc.options != null) {
-                  mc.options.keyUse.setDown(true);
-                  this.forcedUseKeyDown = true;
-               }
-
-               this.step = Step.USING;
-               this.noUsingItemTicks = 0;
-            }
-         }
+         event.setCancelled(true);
+         this.buffered.add(packet);
+         return;
       }
-
-      private void releaseQueuedPongs() {
-         if (mc.getConnection() == null) {
-            this.queuedPongs.clear();
+      if (event.getType() == EventType.SEND) {
+         if (mc.player == null || this.waterBlocked()) {
             return;
          }
-
-         ServerboundPongPacket pong;
-         while ((pong = this.queuedPongs.poll()) != null) {
-            NetworkUtils.sendPacketNoEvent(pong);
+         Packet<?> packet = event.getPacket();
+         if (packet instanceof ServerboundPlayerActionPacket action) {
+            if (action.getAction() == ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM && this.holding) {
+               this.flushPending = true;
+            }
+            return;
          }
-      }
-
-      private void swapSilent() {
-         if (mc.getConnection() != null) {
-            NetworkUtils.sendPacketNoEvent(
-               new ServerboundPlayerActionPacket(
-                  ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN
-               )
-            );
+         if (packet instanceof ServerboundUseItemOnPacket) {
+            if (this.buffering) {
+               this.flushPending = true;
+            }
+            return;
          }
-      }
-
-      private void abort(boolean revertSwap) {
-         this.releaseQueuedPongs();
-         if (revertSwap && this.swapped) {
-            this.swapSilent();
+         if (packet instanceof ServerboundUseItemPacket use) {
+            if (this.handleUseItem(use)) {
+               event.setCancelled(true);
+            }
          }
-
-         this.step = Step.NONE;
-         this.noUsingItemTicks = 0;
-         this.swapped = false;
-         this.targetHand = InteractionHand.MAIN_HAND;
-         if (this.forcedUseKeyDown && mc.options != null) {
-            mc.options.keyUse.setDown(false);
-         }
-
-         this.forcedUseKeyDown = false;
-      }
-
-      private enum Step {
-         NONE,
-         PRE_SWAP,
-         USING
       }
    }
 
-   private final class LegacyMode {
-      private Step step = Step.NONE;
-      private int noUsingItemTicks = 0;
-      private final Queue<Packet<?>> packets = new ConcurrentLinkedQueue<>();
-
-      void onEnable() {
-         this.step = Step.NONE;
-         this.noUsingItemTicks = 0;
-         this.packets.clear();
+   @EventTarget
+   public void onSlowdown(EventSlowdown event) {
+      if (mc.player == null || this.waterBlocked()) {
+         return;
       }
-
-      void onDisable() {
-         this.step = Step.NONE;
-         this.noUsingItemTicks = 0;
-         this.releasePackets();
+      ItemStack active = mc.player.getUseItem();
+      if (active.isEmpty() || this.isStew(active)) {
+         return;
       }
-
-      boolean isActive() {
-         return this.step != Step.NONE;
+      if (!this.shouldApplyNoSlow(active.getUseAnimation())) {
+         return;
       }
-
-      @SuppressWarnings("unchecked")
-      private void releasePackets() {
-         this.step = Step.NONE;
-
-         while (!this.packets.isEmpty()) {
-            Packet<? super ClientPacketListener> packet = (Packet<? super ClientPacketListener>)this.packets.poll();
-            if (packet != null && mc.getConnection() != null) {
-               packet.handle(mc.getConnection());
-            }
-         }
-      }
-
-      private void swap() {
-         if (mc.getConnection() != null) {
-            mc.getConnection()
-               .send(
-                  new ServerboundPlayerActionPacket(
-                     ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN
-                  )
-               );
-         }
-      }
-
-      private boolean isUsable(ItemUseAnimation useAnim) {
-         return useAnim == ItemUseAnimation.EAT || useAnim == ItemUseAnimation.DRINK;
-      }
-
-      void onUpdate(EventUpdate event) {
-         if (mc.player == null) {
-            return;
-         }
-
-         if (this.step != Step.EATING) {
-            this.noUsingItemTicks = 0;
-            return;
-         }
-
-         if (mc.player.isUsingItem()) {
-            this.noUsingItemTicks = 0;
-         } else {
-            this.noUsingItemTicks++;
-            if (this.noUsingItemTicks >= 5) {
-               this.releasePackets();
-               this.swap();
-            }
-         }
-      }
-
-      void onSlowDown(EventSlowdown event) {
-         if (mc.player == null) {
-            return;
-         }
-
-         ItemUseAnimation activeUseAnim = mc.player.getUseItem().getUseAnimation();
-         if (!this.isUsable(activeUseAnim)
-            || mc.player.getUseItemRemainingTicks() <= 0
-            || mc.player.getUsedItemHand() == InteractionHand.OFF_HAND && !mc.player.getMainHandItem().is(Items.AIR)) {
-            return;
-         }
-
-         InteractionHand oppositeHand = mc.player.getUsedItemHand() == InteractionHand.MAIN_HAND
-            ? InteractionHand.OFF_HAND
-            : InteractionHand.MAIN_HAND;
-         if (this.isUsable(mc.player.getItemInHand(oppositeHand).getUseAnimation())) {
-            return;
-         }
-
-         if (this.step != Step.EATING && mc.options != null) {
-            mc.options.keyUse.setDown(false);
-         }
-
-         if (this.step == Step.NONE) {
-            this.step = Step.CANCEL_C0F;
-            boolean isInventoryOpenServerSide = mc.player.containerMenu != mc.player.inventoryMenu;
-            if (isInventoryOpenServerSide && mc.getConnection() != null) {
-               mc.getConnection().send(new ServerboundContainerClosePacket(mc.player.containerMenu.containerId));
-            }
-         } else if (this.step == Step.EATING) {
-            mc.player.setSprinting(true);
-         }
-      }
-
-      void onPacket(EventPacket event) {
-         if (mc.player == null) {
-            return;
-         }
-
-         Packet<?> packet = event.getPacket();
-         if (this.step != Step.NONE) {
-            if (packet instanceof ClientboundPingPacket
-               || packet instanceof ClientboundKeepAlivePacket
-               || packet instanceof ClientboundPlayerPositionPacket
-               || packet instanceof ClientboundSetEntityMotionPacket s12 && s12.getId() == mc.player.getId()) {
-               event.setCancelled(true);
-               this.packets.add(packet);
-               if (this.step == Step.CANCEL_C0F && packet instanceof ClientboundPingPacket) {
-                  this.step = Step.SWAP_HANDS;
-                  if (mc.getConnection() != null) {
-                     mc.getConnection()
-                        .send(
-                           new ServerboundPlayerActionPacket(
-                              ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, Direction.DOWN
-                           )
-                        );
-                  }
-               }
-            }
-         }
-
-         if (packet instanceof ClientboundContainerSetSlotPacket && this.step == Step.SWAP_HANDS) {
-            if (mc.options != null) {
-               mc.options.keyUse.setDown(true);
-            }
-
-            this.step = Step.EATING;
-         }
-
-         if (this.step == Step.EATING) {
-            if (packet instanceof ServerboundPlayerActionPacket actionPacket
-               && actionPacket.getAction() == ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM) {
-               this.releasePackets();
-               this.swap();
-            }
-
-            if (packet instanceof ServerboundUseItemPacket c08) {
-               event.setCancelled(true);
-               NetworkUtils.sendPacketNoEvent(
-                  new ServerboundUseItemPacket(
-                     c08.getHand() == InteractionHand.MAIN_HAND ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND,
-                     c08.getSequence(),
-                     mc.player.getYRot(),
-                     mc.player.getXRot()
-                  )
-               );
-            }
-
-            if (packet instanceof ClientboundContainerSetSlotPacket || packet instanceof ClientboundContainerSetContentPacket) {
-               event.setCancelled(true);
-            }
-         }
-      }
-
-      private enum Step {
-         NONE,
-         CANCEL_C0F,
-         SWAP_HANDS,
-         EATING
+      event.setSlowdown(false);
+      if (mc.player.input.hasForwardImpulse()) {
+         mc.player.setSprinting(true);
       }
    }
 }

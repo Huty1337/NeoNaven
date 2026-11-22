@@ -24,7 +24,11 @@ sourceSets.main.resources {
     srcDir 'src/generated/resources'
 }
 
+repositories.clear()
 repositories {
+    maven { url = "https://neoforged.forgecdn.net/releases" }
+    maven { url = "https://neoforged.forgecdn.net/mojang-meta" }
+    maven { url = "https://libraries.minecraft.net/" }
 }
 
 neoForge {

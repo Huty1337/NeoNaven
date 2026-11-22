@@ -11,6 +11,7 @@ import tech.naven.modules.Module;
 import tech.naven.modules.ModuleInfo;
 import tech.naven.modules.impl.combat.Aura;
 import tech.naven.modules.impl.move.Scaffold;
+import tech.naven.modules.impl.move.Sprint;
 import tech.naven.ui.ClickGUI;
 import tech.naven.ui.notification.Notification;
 import tech.naven.ui.notification.NotificationLevel;
@@ -22,6 +23,7 @@ import tech.naven.values.ValueBuilder;
 import tech.naven.values.impl.BooleanValue;
 import tech.naven.values.impl.FloatValue;
 import tech.naven.values.impl.ModeValue;
+import com.mojang.blaze3d.platform.InputConstants;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -56,6 +58,7 @@ import org.apache.commons.lang3.tuple.Pair;
 public class InventoryCleaner extends Module {
    private static final TimeHelper timer = new TimeHelper();
    private int sprintStopCooldown = 0;
+   private boolean sprintSuppressed = false;
    private boolean lastSprintState = false;
    private int actionCooldown = 999;
    private final FloatValue delay = ValueBuilder.create(this, "Delay (ms)")
@@ -391,6 +394,31 @@ public class InventoryCleaner extends Module {
       this.lastSprintState = nowSprinting;
       if (this.isPerformingSilentAction()) {
          this.suppressSprintForInventory();
+         this.sprintSuppressed = true;
+      } else if (this.sprintSuppressed) {
+         this.sprintSuppressed = false;
+         this.restoreSprintState();
+      }
+   }
+
+   private void restoreSprintState() {
+      if (mc.player == null) {
+         return;
+      }
+
+      boolean physicallyDown = InputConstants.isKeyDown(mc.getWindow(), mc.options.keySprint.getKey().getValue());
+      boolean autoSprint = Naven.getInstance().getModuleManager().getModule(Sprint.class).isEnabled();
+      mc.options.keySprint.setDown(physicallyDown || autoSprint);
+      if (physicallyDown || autoSprint) {
+         mc.player.setSprinting(true);
+      }
+   }
+
+   @Override
+   public void onDisable() {
+      if (this.sprintSuppressed) {
+         this.sprintSuppressed = false;
+         this.restoreSprintState();
       }
    }
 

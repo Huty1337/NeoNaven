@@ -154,4 +154,17 @@ public abstract class MixinLocalPlayer extends AbstractClientPlayer {
       Naven.getInstance().getEventManager().call(event);
       return event.isSlowdown();
    }
+
+   @Redirect(
+      method = {"modifyInput"},
+      at = @At(
+         value = "INVOKE",
+         target = "Lnet/minecraft/client/player/LocalPlayer;isUsingItem()Z"
+      )
+   )
+   public boolean onSlowdownInput(LocalPlayer localPlayer) {
+      EventSlowdown event = new EventSlowdown(localPlayer.isUsingItem());
+      Naven.getInstance().getEventManager().call(event);
+      return event.isSlowdown();
+   }
 }

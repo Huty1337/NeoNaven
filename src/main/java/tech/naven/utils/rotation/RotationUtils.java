@@ -259,6 +259,31 @@ public class RotationUtils {
       return new Vec3(closestX, closestY, closestZ);
    }
 
+   public static boolean rayHitsBox(float yaw, float pitch, double range, AABB box) {
+      if (mc.player == null || box == null) {
+         return false;
+      } else {
+         Vec3 eyePos = mc.player.getEyePosition();
+         Vec3 look = getLook(yaw, pitch);
+         Vec3 end = eyePos.add(look.x * range, look.y * range, look.z * range);
+         java.util.Optional<Vec3> clip = box.clip(eyePos, end);
+         if (clip.isEmpty()) {
+            return false;
+         }
+
+         double boxDistance = clip.get().distanceTo(eyePos);
+         HitResult blockHit = RayTraceUtil.rayCast(range, 1.0F, false, new Rotation(yaw, pitch));
+         if (blockHit != null && blockHit.getType() == HitResult.Type.BLOCK) {
+            return blockHit.getLocation().distanceTo(eyePos) >= boxDistance - 0.05;
+         }
+         return true;
+      }
+   }
+
+   public static boolean didHitEntity(float yaw, float pitch, double range, Entity entity) {
+      return entity != null && rayHitsBox(yaw, pitch, range, entity.getBoundingBox().inflate(0.05));
+   }
+
    public static Vector2f getRotations(Entity entity) {
       if (entity == null) {
          return null;

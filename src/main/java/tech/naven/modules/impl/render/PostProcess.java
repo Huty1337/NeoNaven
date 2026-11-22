@@ -1,14 +1,13 @@
 package tech.naven.modules.impl.render;
 
 import tech.naven.Naven;
-import tech.naven.events.api.types.EventType;
 import tech.naven.modules.Category;
 import tech.naven.modules.Module;
 import tech.naven.modules.ModuleInfo;
 import tech.naven.modules.ModuleManager;
 import tech.naven.modules.impl.combat.Aura;
 import tech.naven.utils.renderer.BlurUtils;
-import tech.naven.utils.renderer.GlowUtils;
+import tech.naven.utils.renderer.ShadowUtils;
 import tech.naven.values.ValueBuilder;
 import tech.naven.values.impl.BooleanValue;
 import tech.naven.values.impl.FloatValue;
@@ -20,7 +19,6 @@ import com.mojang.blaze3d.vertex.PoseStack;
    category = Category.RENDER
 )
 public class PostProcess extends Module {
-   private static final boolean GLOW_ENABLED = false;
    private final BooleanValue blur = ValueBuilder.create(this, "Blur").setDefaultBooleanValue(true).build().getBooleanValue();
    private final FloatValue blurFPS = ValueBuilder.create(this, "Blur FPS")
       .setVisibility(this.blur::getCurrentValue)
@@ -58,8 +56,8 @@ public class PostProcess extends Module {
          BlurUtils.onRenderAfterWorld(stack, this.blurFPS.getCurrentValue(), (int)this.strength.getCurrentValue());
       }
 
-      if (this.bloom.getCurrentValue() && GLOW_ENABLED) {
-         GlowUtils.onRenderAfterWorld(stack, this.bloomFPS.getCurrentValue(), 48.0F, 1.0F, 1.0F, EventType.GLOW);
+      if (this.bloom.getCurrentValue()) {
+         ShadowUtils.onRenderAfterWorld(stack, this.bloomFPS.getCurrentValue());
       }
    }
 

@@ -18,8 +18,6 @@ public class Notification {
       this.maxAge = age;
    }
 
-   
-   
    public float getWidth() {
       float stringWidth = Fonts.harmony.getWidth(this.message, 0.35);
       return stringWidth + 12.0F;
